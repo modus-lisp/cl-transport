@@ -43,7 +43,7 @@
   :version "0.1.0"
   :author "ynniv"
   :license "MIT"
-  :depends-on ("sb-bsd-sockets" "bordeaux-threads" "seal" "uiop" "cl-transport/loop")
+  :depends-on ("sb-bsd-sockets" "bordeaux-threads" "seal" "cram" "uiop" "cl-transport/loop")
   :serial t
   :components ((:module "src" :serial t
                 :components ((:file "ice-packages")   ; the package + its byte helpers
