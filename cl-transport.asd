@@ -77,6 +77,17 @@
   :depends-on ("cl-transport/sockets")
   :components ((:module "src" :components ((:file "http-server")))))
 
+;;; A message channel between threads that share no state: MODUS:MAKE-CHANNEL on modus, a
+;;; lock + condition-variable queue of COPIES elsewhere -- one threading model on both Lisps.
+;;; Values are copied (plain data only), never shared, so a thread never holds another's objects.
+(defsystem "cl-transport/chan"
+  :description "A copying message channel between threads: modus channels on modus, a locked
+                queue of copies on SBCL.  No dependencies."
+  :version "0.1.0"
+  :author "ynniv"
+  :license "MIT"
+  :components ((:module "src" :components ((:file "chan")))))
+
 ;;; One thread, many sockets: an event loop over /sockets -- watches, timers, posted work.
 ;;; What a board with twelve thread slots on one core runs its network on.
 (defsystem "cl-transport/loop"

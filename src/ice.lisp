@@ -51,7 +51,17 @@
   ;; ---- on an event loop (ice-loop.lisp) ------------------------------------------------------
   (loop nil)                                   ; the CL-TRANSPORT.LOOP:EVENT-LOOP it runs on, or NIL
   (txns (make-hash-table :test 'equalp))       ; transaction id -> pending STUN/TURN request
-  (timers '()))                                ; this agent's live timers, cancelled at close
+  (timers '())                                 ; this agent's live timers, cancelled at close
+  ;; ---- PULL mode (ICE-SERVE :MODE :PULL) ------------------------------------------------------
+  ;; No receive thread: the agent's OWNER calls ICE-POLL, which reads and dispatches what has
+  ;; arrived and sends any checks that are due.  Everything stays on one thread -- which is what
+  ;; a runtime whose threads share no state (modus) needs, and costs nothing anywhere else.
+  (pull nil)                                   ; T: ICE-POLL drives this agent
+  (rxbuf nil)                                  ; ICE-POLL's receive buffer, made on first use
+  (checks nil))                                ; pending checks in pull mode: a %PULL-CHECKS, or NIL
+
+;;; The state ICE-START-CHECKS keeps in pull mode, where there is no check thread to keep it.
+(defstruct %pull-checks deadline (next 0) interval tiebreaker username priority)
 
 (defun ice-silent-secs (agent)
   "Seconds since anything arrived from the peer, or NIL if nothing ever has."
@@ -360,6 +370,11 @@ low-overhead ChannelData framing automatically.  Idempotent per peer transport a
   (let ((alloc (ice-agent-turn agent)))
     (when (and alloc (ice-agent-loop agent))           ; on an event loop: no thread
       (return-from ice-bind-relay-peer-async (%bind-relay-peer-on-loop agent alloc from-host from-port)))
+    ;; In PULL mode there is no thread to wait for the ChannelBind answer on (and the owner's own
+    ;; poll is what would read it).  Relayed traffic keeps riding Data/Send indications, which
+    ;; carry the same bytes with 36 more of framing -- correct, a little less compact.
+    (when (ice-agent-pull agent)
+      (return-from ice-bind-relay-peer-async nil))
     (when alloc
       (let* ((ip (format nil "~{~d~^.~}" (coerce from-host 'list)))
              (k (format nil "~a:~d" ip from-port)))
@@ -437,12 +452,39 @@ low-overhead ChannelData framing automatically.  Idempotent per peer transport a
                         (t (return-from %ipv4-literal-p nil))))
          (and (= parts 3) (plusp digits)))))
 
+(defun %send-checks (agent tiebreaker username priority)
+  "One round of STUN Binding checks, to each of the peer's dotted-IPv4 candidates."
+  (dolist (c (remove-if-not #'%ipv4-literal-p (ice-agent-remote-candidates agent)
+                            :key #'ice-candidate-ip))
+    (ignore-errors
+      (ice-send agent
+                (encode-stun +binding-request+ (stun-transaction-id)
+                             (list (cons +attr-username+ username)
+                                   (cons +attr-ice-controlled+ tiebreaker)
+                                   (cons +attr-priority+ (u32be priority)))
+                             :integrity-key (ice-agent-remote-pwd agent) :fingerprint t)
+                (sb-bsd-sockets:make-inet-address (ice-candidate-ip c))
+                (ice-candidate-port c)))))
+
 (defun ice-start-checks (agent &key (interval 0.2) (duration 15.0) (priority 1845494015))
   "Full-agent behaviour layered on the ICE-lite responder: periodically send STUN connectivity
 checks to each of the peer's candidates.  We don't nominate (the peer, controlling, does that) —
 the point is that sending these punches OUR NAT mapping open toward the peer, so a restricted-cone
 NAT lets the peer's own checks reach us.  Runs on its own thread until a peer address is
-established or DURATION elapses.  Call after ICE-SERVE."
+established or DURATION elapses.  Call after ICE-SERVE.
+
+In PULL mode (ICE-SERVE :MODE :PULL) there is no thread: the checks are remembered and ICE-POLL
+sends each round when it falls due, on the owner's thread."
+  (when (ice-agent-pull agent)
+    (setf (ice-agent-checks agent)
+          (make-%pull-checks
+           :deadline (+ (get-internal-real-time) (round (* duration internal-time-units-per-second)))
+           :interval (round (* interval internal-time-units-per-second))
+           :tiebreaker (random-bytes 8)
+           :username (ascii (format nil "~a:~a" (ice-agent-remote-ufrag agent)
+                                    (ice-agent-local-ufrag agent)))
+           :priority priority))
+    (return-from ice-start-checks agent))
   (setf (ice-agent-check-thread agent)
         (bt:make-thread
          (lambda ()
@@ -453,17 +495,7 @@ established or DURATION elapses.  Call after ICE-SERVE."
                                           (ice-agent-local-ufrag agent)))))
              (loop until (or (ice-agent-peer agent) (ice-agent-stop agent)
                              (>= (get-internal-real-time) deadline))
-                   do (dolist (c (remove-if-not #'%ipv4-literal-p (ice-agent-remote-candidates agent)
-                                                :key #'ice-candidate-ip))
-                        (ignore-errors
-                          (ice-send agent
-                                    (encode-stun +binding-request+ (stun-transaction-id)
-                                                 (list (cons +attr-username+ username)
-                                                       (cons +attr-ice-controlled+ tiebreaker)
-                                                       (cons +attr-priority+ (u32be priority)))
-                                                 :integrity-key (ice-agent-remote-pwd agent) :fingerprint t)
-                                    (sb-bsd-sockets:make-inet-address (ice-candidate-ip c))
-                                    (ice-candidate-port c))))
+                   do (%send-checks agent tiebreaker username priority)
                       (sleep interval))))
          :name "ice-checks"))
   agent)
@@ -578,8 +610,19 @@ PEER-HOST is a 4-octet vector.  Replies ride Send indications until a channel bi
           (ice-note-peer agent (list :relay-send tgt))
           (%deliver-packet agent inner :relay-send tgt)))))
 
-(defun ice-serve (agent)
-  "Start the receive loop on its own thread.  Returns AGENT."
+(defun ice-serve (agent &key (mode :thread))
+  "Start receiving on AGENT.  Returns AGENT.
+
+MODE :THREAD (the default) starts the receive loop on its own thread, which hands every non-STUN
+datagram to ON-PACKET from that thread.
+
+MODE :PULL starts no thread: the agent's owner calls ICE-POLL whenever it wants what has arrived,
+and ON-PACKET runs inside that call, on the owner's thread.  For a runtime whose threads share no
+state (modus: a thread may not store its objects into another thread's), and for anything that
+would rather own its socket than synchronise with a reader."
+  (when (eq mode :pull)
+    (setf (ice-agent-pull agent) t)
+    (return-from ice-serve agent))
   (setf (ice-agent-thread agent)
         (bt:make-thread
          (lambda ()
@@ -594,6 +637,41 @@ PEER-HOST is a 4-octet vector.  Replies ride Send indications until a channel bi
                  (error () (unless (ice-agent-stop agent) (sleep 0.005)))))))
          :name "webrtc-data-ice"))
   agent)
+
+(defun %socket-readable-p (agent seconds)
+  (ignore-errors
+    (sb-sys:wait-until-fd-usable (sb-bsd-sockets:socket-file-descriptor (ice-agent-socket agent))
+                                 :input (max 0 seconds))))
+
+(defun ice-poll (agent &key (timeout 0) (max 64))
+  "PULL MODE: send the checks that are due, then dispatch what has arrived on AGENT's socket --
+waiting up to TIMEOUT seconds for the first datagram, then taking up to MAX more without waiting.
+ON-PACKET (and the STUN answers) run here, on the caller's thread.  Returns the number of
+datagrams dispatched.  Only for an agent started with (ICE-SERVE AGENT :MODE :PULL)."
+  (let ((ck (ice-agent-checks agent)) (now (get-internal-real-time)))
+    (when ck
+      (cond ((or (ice-agent-peer agent) (ice-agent-stop agent) (>= now (%pull-checks-deadline ck)))
+             (setf (ice-agent-checks agent) nil))
+            ((>= now (%pull-checks-next ck))
+             (setf (%pull-checks-next ck) (+ now (%pull-checks-interval ck)))
+             (%send-checks agent (%pull-checks-tiebreaker ck) (%pull-checks-username ck)
+                           (%pull-checks-priority ck))))))
+  (let ((buf (or (ice-agent-rxbuf agent)
+                 (setf (ice-agent-rxbuf agent) (make-array 4096 :element-type '(unsigned-byte 8)))))
+        (n 0))
+    (when (and (not (ice-agent-stop agent)) (%socket-readable-p agent timeout))
+      (loop
+        (multiple-value-bind (b len host port)
+            (handler-case (sb-bsd-sockets:socket-receive (ice-agent-socket agent) buf nil)
+              (error () (return)))
+          (declare (ignore b))
+          (when (and len (plusp len))
+            (incf n)
+            (handler-case (ice-dispatch agent buf len host port)
+              (error (e) (tdbg "ice-poll dispatch error: ~a" e)))))
+        (when (or (>= n max) (ice-agent-stop agent) (not (%socket-readable-p agent 0)))
+          (return))))
+    n))
 
 (defun ice-close (agent)
   (when (ice-agent-loop agent) (return-from ice-close (ice-close-on-loop agent)))
