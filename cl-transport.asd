@@ -64,6 +64,19 @@
   :depends-on ((:feature :sbcl (:require "sb-bsd-sockets")))
   :components ((:module "src" :components ((:file "sockets")))))
 
+;;; A thin HTTP/1.1 server on /sockets: routes, static files, server-sent events, one
+;;; request per connection.  What the org's JSON-RPC endpoints, SDP signalling POSTs and
+;;; illatio's OpenAI API need, so none of them needs hunchentoot (and, through it, cl+ssl,
+;;; CFFI and OpenSSL, which modus does not have).  Grown from illatio's server.lisp.
+(defsystem "cl-transport/http-server"
+  :description "A thin HTTP/1.1 server: routes, static files, SSE.  On cl-transport/sockets;
+                runs on SBCL and on modus."
+  :version "0.1.0"
+  :author "ynniv"
+  :license "MIT"
+  :depends-on ("cl-transport/sockets")
+  :components ((:module "src" :components ((:file "http-server")))))
+
 ;;; One thread, many sockets: an event loop over /sockets -- watches, timers, posted work.
 ;;; What a board with twelve thread slots on one core runs its network on.
 (defsystem "cl-transport/loop"

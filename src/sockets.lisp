@@ -38,7 +38,9 @@
    ;; TCP
    #:tcp-socket #:tcp-socket-p #:tcp-connect #:tcp-listen #:tcp-listener-port #:tcp-accept
    #:tcp-listener-close #:tcp-read-exactly #:tcp-read-available #:tcp-buffered-p
-   #:tcp-write #:tcp-shutdown-output #:tcp-close #:tcp-closed-p
+   #:tcp-write #:tcp-shutdown-output #:tcp-shutdown #:tcp-close #:tcp-closed-p
+   ;; TCP as a Lisp stream (what usocket's SOCKET-STREAM gave), and who is at the other end
+   #:tcp-socket-sock #:tcp-socket-from #:tcp-socket-stream #:tcp-peer #:tcp-local-port
    ;; waiting
    #:wait-readable #:seconds-until))
 
@@ -233,11 +235,17 @@
 
 (defstruct (tcp-socket (:constructor %make-tcp-socket (sock)))
   sock (buf (%octets 0)) (pos 0) (eof nil) (closed nil)
-  (rx nil))                             ; the receive buffer, made once (see %FILL)
+  (rx nil)                              ; the receive buffer, made once (see %FILL)
+  (lstream nil))                        ; the Lisp stream over it, once asked for (TCP-SOCKET-STREAM)
 
 (defun tcp-closed-p (ts) (tcp-socket-closed ts))
 (defun %buffered (ts) (- (length (tcp-socket-buf ts)) (tcp-socket-pos ts)))
-(defun tcp-buffered-p (ts) (and (tcp-socket-p ts) (plusp (%buffered ts))))
+(defun tcp-buffered-p (ts)
+  "Whether TS has bytes in hand: in its own buffer, or in its stream's (TCP-SOCKET-STREAM)."
+  (and (tcp-socket-p ts)
+       (or (plusp (%buffered ts))
+           (let ((s (tcp-socket-lstream ts)))
+             (and s (open-stream-p s) (ignore-errors (listen s)) t)))))
 
 (defun %fill (ts seconds)
   "Wait up to SECONDS for input and read what is there.  NIL if nothing came; end
@@ -300,13 +308,76 @@
         :ok)
     (error () :closed)))
 
+;;; --- TCP as a Lisp stream ---------------------------------------------------------
+;;;
+;;; For code that talks a protocol through READ-BYTE / READ-LINE / WRITE-SEQUENCE -- an
+;;; HTTP server, a Bitcoin peer, a SOCKS proxy -- rather than through TCP-READ-EXACTLY.
+;;; ONE OR THE OTHER per socket: the stream has its own input buffer, so bytes this
+;;; socket has already buffered for TCP-READ-EXACTLY would be invisible to it, and bytes
+;;; the stream has buffered are invisible to TCP-READ-AVAILABLE.  Asking for a stream
+;;; after reading through the socket's own buffer is therefore an error rather than a
+;;; silent loss.  WAIT-READABLE and TCP-CLOSE know about the stream.
+
+(defun tcp-socket-from (sock)
+  "A fresh TCP-SOCKET over SOCK, a connected SB-BSD-SOCKETS socket (or the socket of
+   another TCP-SOCKET).  For the thread a connection is handed to on modus: a thread there
+   gets COPIES of its arguments in memory it may not store its own objects into, so it
+   wraps the socket afresh rather than fill the copy's buffers."
+  (%make-tcp-socket (if (tcp-socket-p sock) (tcp-socket-sock sock) sock)))
+
+(defun tcp-socket-stream (ts &key (element-type '(unsigned-byte 8)) timeout)
+  "A bidirectional Lisp stream over TCP-SOCKET TS, made the first time it is asked for
+   and the same stream after (ELEMENT-TYPE and TIMEOUT only count the first time).
+   ELEMENT-TYPE is (UNSIGNED-BYTE 8) by default; CHARACTER for a text protocol; :DEFAULT
+   for a bivalent stream where the Lisp has one (SBCL).  TIMEOUT, seconds, bounds each
+   blocking read or write on SBCL (an SB-SYS:IO-TIMEOUT); modus accepts it and ignores
+   it.  Output is buffered: FINISH-OUTPUT sends."
+  (or (tcp-socket-lstream ts)
+      (progn
+        (when (plusp (%buffered ts))
+          (error "tcp-socket-stream: ~d bytes were already read through the socket's own ~
+                  buffer; a stream would not see them" (%buffered ts)))
+        (setf (tcp-socket-lstream ts)
+              (sb-bsd-sockets:socket-make-stream (tcp-socket-sock ts)
+                                                 :input t :output t
+                                                 :element-type element-type
+                                                 :buffering :full
+                                                 :timeout timeout)))))
+
+(defun %dotted (address)
+  (and (vectorp address) (= (length address) 4) (format nil "~{~d~^.~}" (coerce address 'list))))
+
+(defun tcp-peer (ts)
+  "(values host port) of TS's other end: HOST a dotted quad.  NIL when the kernel will not
+   say (the peer already gone)."
+  (multiple-value-bind (address port)
+      (ignore-errors (sb-bsd-sockets:socket-peername (if (tcp-socket-p ts) (tcp-socket-sock ts) ts)))
+    (if address (values (%dotted address) port) nil)))
+
+(defun tcp-local-port (ts)
+  "The local port of TS (a TCP-SOCKET)."
+  (nth-value 1 (sb-bsd-sockets:socket-name (if (tcp-socket-p ts) (tcp-socket-sock ts) ts))))
+
 (defun tcp-shutdown-output (ts)
   "Half-close: the peer reads end of stream; we can still read."
   (ignore-errors (sb-bsd-sockets:socket-shutdown (tcp-socket-sock ts) :direction :output)))
 
-(defun tcp-close (ts)
+(defun tcp-shutdown (ts &key (direction :io))
+  "Shut TS down (:IO both ways, :INPUT, :OUTPUT) without closing it: a thread blocked
+   reading it wakes to end of stream, and the descriptor stays its owner's to close."
+  (ignore-errors (sb-bsd-sockets:socket-shutdown (tcp-socket-sock ts) :direction direction)))
+
+(defun tcp-close (ts &key abort)
+  "Close TS.  A stream made by TCP-SOCKET-STREAM has its output sent first (unless ABORT),
+   as closing the stream would; then both directions are shut down and it is closed.  To
+   wake ANOTHER thread blocked reading TS, use TCP-SHUTDOWN and let that thread close it:
+   closing a descriptor does not wake a reader on Linux, and on SBCL closing a stream
+   another thread is inside is a race."
   (unless (tcp-socket-closed ts)
     (setf (tcp-socket-closed ts) t)
+    (let ((stream (tcp-socket-lstream ts)))
+      (when (and stream (not abort)) (ignore-errors (finish-output stream))))
+    (ignore-errors (sb-bsd-sockets:socket-shutdown (tcp-socket-sock ts) :direction :io))
     (ignore-errors (sb-bsd-sockets:socket-close (tcp-socket-sock ts)))))
 
 (defun tcp-connect (host port &key (timeout-secs 10))

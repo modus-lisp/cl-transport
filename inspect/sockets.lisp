@@ -102,6 +102,45 @@
          (udp-close sender))
     (udp-close u) (tcp-listener-close l)))
 
+(head "TCP as a Lisp stream")
+;; what usocket's SOCKET-STREAM gave the org's servers and clients: a byte stream for one
+;; end, a character stream for the other, the peer's address, a close that wakes a reader
+(let* ((l (tcp-listen)) (port (tcp-listener-port l))
+       (c (tcp-connect "127.0.0.1" port)) (a (tcp-accept l :timeout-ms 2000)))
+  (unwind-protect
+       (let ((cs (tcp-socket-stream c :element-type 'character))
+             (as (tcp-socket-stream a)))
+         (ok "the same stream the second time" (eq cs (tcp-socket-stream c :element-type 'character)))
+         (write-line "hello over a stream" cs) (finish-output cs)
+         (ok "bytes arrive on the byte stream"
+             (equal (loop repeat 5 collect (read-byte as)) (map 'list #'char-code "hello")))
+         (ok "WAIT-READABLE sees bytes the stream has buffered"
+             (and (member a (wait-readable (list a) 0)) t))
+         (write-sequence (map '(vector (unsigned-byte 8)) #'char-code (format nil "back~%")) as) (finish-output as)
+         (ok "and lines on the character stream" (equal (read-line cs) "back"))
+         (multiple-value-bind (host p) (tcp-peer a)
+           (ok "TCP-PEER: the dialler, loopback" (and (equal host "127.0.0.1") (eql p (tcp-local-port c)))))
+         (ok "a stream after reading through the socket's own buffer is refused"
+             (let ((c2 (tcp-connect "127.0.0.1" port)) (a2 (tcp-accept l :timeout-ms 2000)))
+               (unwind-protect
+                    (progn (tcp-write c2 (v 1 2 3))
+                           (tcp-read-exactly a2 1 (deadline 2000))
+                           (handler-case (progn (tcp-socket-stream a2) nil) (error () t)))
+                 (tcp-close c2) (tcp-close a2))))
+         ;; TCP-SHUTDOWN from another thread ends a read blocked on the stream (a bare close(2)
+         ;; does not, on Linux, and on SBCL closing a stream another thread is reading races)
+         (loop for b = (read-byte as) until (= b 10))      ; drain the rest of the line
+         (let* ((reader (sb-thread:make-thread
+                         (lambda (s) (handler-case (read-byte s nil :eof) (error () :error)))
+                         :arguments (list as))))
+           (sleep 0.2)
+           (tcp-shutdown a)
+           (let ((r (sb-thread:join-thread reader :timeout 5 :default :still-blocked)))
+             (ok "TCP-SHUTDOWN wakes a reader blocked in READ-BYTE" (member r '(:eof :error)) (prin1-to-string r))))
+         (tcp-close a)
+         (ok "and the far end reads end of stream" (eq :eof (read-line cs nil :eof))))
+    (tcp-close c) (tcp-close a) (tcp-listener-close l)))
+
 (format t "~%~d passed, ~d failed~%" *pass* *fail*)
 (finish-output)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))
