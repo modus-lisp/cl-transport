@@ -185,7 +185,13 @@
   "Query parameter NAME's value, decoded, or NIL."
   (cdr (assoc name (query-params request) :test #'string=)))
 
-(defun request-responded-p (request) (request-responded request))
+(defun request-responded-p (request)
+  "Whether REQUEST's response has been (or is being) sent."
+  (request-responded request))
+(defun (setf request-responded-p) (value request)
+  "Set T when a handler writes its response to REQUEST-STREAM itself (WRITE-HEAD,
+   WRITE-RESPONSE), so the server adds nothing after it."
+  (setf (request-responded request) value))
 
 (defun %read-chunked (s max-body)
   (let ((out (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0)))
