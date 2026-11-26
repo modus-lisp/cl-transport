@@ -247,6 +247,26 @@
            (let ((s (tcp-socket-lstream ts)))
              (and s (open-stream-p s) (ignore-errors (listen s)) t)))))
 
+(defun %receive (sock rx)
+  "One receive into the octet buffer RX: (values rx bytes-read), 0 at end of stream or on
+   an error.  SBCL's SB-BSD-SOCKETS:SOCKET-RECEIVE copies what it read into the buffer one
+   (SETF ELT) at a time -- measured, the net thread of a cl-consensus node spent half its
+   time there: 8 peers fetching 1 MB blocks over loopback moved 42 MB/s, and 107 MB/s
+   with read(2) straight into the pinned buffer --
+   so on SBCL it is read(2); elsewhere (modus) SOCKET-RECEIVE, with an explicit octet buffer
+   (given NIL, SBCL allocates a CHARACTER one)."
+  #+sbcl
+  (loop (multiple-value-bind (n errno)
+            (sb-sys:with-pinned-objects (rx)
+              (sb-unix:unix-read (sb-bsd-sockets:socket-file-descriptor sock)
+                                 (sb-sys:vector-sap rx) (length rx)))
+          (cond (n (return (values rx n)))
+                ((eql errno sb-unix:eintr))                ; interrupted: again
+                (t (return (values rx 0))))))
+  #-sbcl
+  (handler-case (sb-bsd-sockets:socket-receive sock rx (length rx))
+    (error () (values nil 0))))
+
 (defun %fill (ts seconds)
   "Wait up to SECONDS for input and read what is there.  NIL if nothing came; end
    of stream sets EOF."
@@ -255,10 +275,7 @@
     ;; buffer per read, then CONCATENATE and SUBSEQ, was most of what a Pi Zero board's desk
     ;; session allocated -- its RFB server and gateway talk over in-process TCP, a read per input.
     (let ((rx (or (tcp-socket-rx ts) (setf (tcp-socket-rx ts) (%octets +tcp-recv-chunk+)))))
-      (multiple-value-bind (buf n)
-          ;; an explicit octet buffer: given NIL, SBCL allocates a CHARACTER one
-          (handler-case (sb-bsd-sockets:socket-receive (tcp-socket-sock ts) rx +tcp-recv-chunk+)
-            (error () (values nil 0)))
+      (multiple-value-bind (buf n) (%receive (tcp-socket-sock ts) rx)
         (declare (ignore buf))
         (if (or (null n) (zerop n))
             (setf (tcp-socket-eof ts) t)
