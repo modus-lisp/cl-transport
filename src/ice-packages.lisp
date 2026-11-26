@@ -105,7 +105,7 @@
    #:ice-dispatch #:ice-gather-relay #:ice-gather-srflx #:ice-handle-stun
    #:ice-local-end-type #:ice-note-peer #:ice-offered-counts #:ice-relayed-inner
    #:ice-relayed-inner-send #:ice-remote-end-type #:ice-route-label #:ice-selection-secs
-   #:ice-send #:ice-send-to-peer #:ice-serve #:ice-poll #:ice-agent-pull #:ice-silent-secs
+   #:ice-send #:ice-send-to-peer #:ice-serve #:ice-poll #:ice-agent-pull #:ice-turn-upkeep-stats #:*turn-permission-refresh-seconds* #:*turn-channel-refresh-seconds* #:ice-silent-secs
    #:ice-start-checks #:ice-string #:local-ipv4 #:make-ice
    #:make-ice-agent #:resolve-host #:tdbg #:ice-accept-remote))
 

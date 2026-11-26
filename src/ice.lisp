@@ -58,7 +58,8 @@
   ;; a runtime whose threads share no state (modus) needs, and costs nothing anywhere else.
   (pull nil)                                   ; T: ICE-POLL drives this agent
   (rxbuf nil)                                  ; ICE-POLL's receive buffer, made on first use
-  (checks nil))                                ; pending checks in pull mode: a %PULL-CHECKS, or NIL
+  (checks nil)                                 ; pending checks in pull mode: a %PULL-CHECKS, or NIL
+  (turn-maint nil))                            ; the TURN allocation's upkeep in pull mode, or NIL
 
 ;;; The state ICE-START-CHECKS keeps in pull mode, where there is no check thread to keep it.
 (defstruct %pull-checks deadline (next 0) interval tiebreaker username priority)
@@ -573,7 +574,9 @@ discriminator; what the datagram IS has to be."
                      (let ((hv (sb-bsd-sockets:make-inet-address pip)))
                        (ice-bind-relay-peer-async agent hv pport)
                        (ice-relayed-inner-send agent (as-u8vec data) hv pport))))))
-              (type (turn-deliver-control alloc tid type attrs)))))))
+              (type (if (ice-agent-pull agent)
+                        (%pull-turn-reply agent tid type attrs)   ; the owner's own upkeep
+                        (turn-deliver-control alloc tid type attrs))))))))
       ;; --- ordinary direct datagram -----------------------------------------------------
       (t
        (%note-peer-alive agent)                       ; direct peer traffic, or its consent check
@@ -643,11 +646,138 @@ would rather own its socket than synchronise with a reader."
     (sb-sys:wait-until-fd-usable (sb-bsd-sockets:socket-file-descriptor (ice-agent-socket agent))
                                  :input (max 0 seconds))))
 
+;;; ---- PULL mode: the TURN allocation's upkeep ------------------------------------------------
+;;;
+;;; A TURN allocation dies at its LIFETIME (600 s by default), a permission after 300 s and a
+;;; channel binding after 600 s, unless refreshed (RFC 5766 7, 8, 11).  The threaded agent had
+;;; a refresh THREAD (TURN-START-REFRESH); a pull-mode agent's owner does it from ICE-POLL: each
+;;; refresh is a transaction sent, retransmitted on the STUN backoff, and answered through the
+;;; socket the owner already reads (ICE-DISPATCH hands TURN control responses to
+;;; %PULL-TURN-REPLY in pull mode).  A 438 (stale nonce) takes the new nonce and goes again at
+;;; once; a transaction that gets no answer is tried again a few seconds later.
+
+(defparameter *turn-permission-refresh-seconds* 240
+  "How often a pull-mode agent renews its TURN permissions (they expire after 300 s).")
+(defparameter *turn-channel-refresh-seconds* 480
+  "How often a pull-mode agent renews its TURN channel bindings (they expire after 600 s).")
+
+(defstruct %pull-turn
+  (refresh-at 0) (perms-at 0) (chans-at 0)      ; when each next falls due (internal time)
+  (pending '())                                 ; ((tid kind msg next-send rto give-up-at) ...)
+  (refreshes 0) (perm-refreshes 0) (chan-refreshes 0) (failures 0))   ; counts, for tests
+
+(defun %secs->itu (secs) (round (* secs internal-time-units-per-second)))
+
+(defun %pull-turn-schedule (agent)
+  "Start the upkeep for AGENT's allocation, counted from now."
+  (let* ((alloc (ice-agent-turn agent)) (now (get-internal-real-time)))
+    (setf (ice-agent-turn-maint agent)
+          (make-%pull-turn
+           :refresh-at (+ now (%secs->itu (max 1 (/ (turn-alloc-lifetime alloc) 2))))
+           :perms-at (+ now (%secs->itu *turn-permission-refresh-seconds*))
+           :chans-at (+ now (%secs->itu *turn-channel-refresh-seconds*))))))
+
+(defun %pull-turn-request (agent kind type extra)
+  "Send an authenticated TURN request of TYPE and remember it as KIND until it is answered."
+  (let* ((alloc (ice-agent-turn agent)) (m (ice-agent-turn-maint agent))
+         (tid (stun-transaction-id))
+         (msg (encode-stun type tid (%turn-auth-attrs alloc extra) :integrity-key (turn-alloc-key alloc)))
+         (now (get-internal-real-time)))
+    (ignore-errors (%send-to-server alloc msg))
+    (push (list tid kind (list type extra) (+ now (%secs->itu 0.5)) 0.5 (+ now (%secs->itu 8)))
+          (%pull-turn-pending m))))
+
+(defun %pull-turn-send (agent kind)
+  (let ((alloc (ice-agent-turn agent)))
+    (ecase kind
+      (:refresh (%pull-turn-request agent :refresh +turn-refresh+
+                                    (list (cons +attr-lifetime+ (u32be (turn-alloc-lifetime alloc))))))
+      (:perm (loop for ip being the hash-keys of (turn-alloc-perms alloc)
+                   do (%pull-turn-request agent :perm +turn-create-perm+
+                                          (list (cons +attr-xor-peer-address+
+                                                      (xor-mapped-address (%inet ip) 0))))))
+      (:chan (loop for chan being the hash-keys of (turn-alloc-chan->peer alloc)
+                     using (hash-value peer)
+                   do (%pull-turn-request agent :chan +turn-channel-bind+
+                                          (list (cons +attr-channel-number+
+                                                      (cat-bytes (u16be chan) (u16be 0)))
+                                                (cons +attr-xor-peer-address+
+                                                      (xor-mapped-address (%inet (car peer)) (cdr peer))))))))))
+
+(defun %pull-turn-reply (agent tid type attrs)
+  "A TURN control response, in pull mode: settle the transaction it answers."
+  (let* ((m (ice-agent-turn-maint agent))
+         (p (and m (find tid (%pull-turn-pending m) :key #'first :test #'equalp)))
+         (alloc (ice-agent-turn agent)))
+    (when p
+      (setf (%pull-turn-pending m) (remove p (%pull-turn-pending m)))
+      (destructuring-bind (tid kind (rtype extra) &rest more) p
+        (declare (ignore tid more))
+        (cond
+          ((= type (logior rtype #x0100))           ; success
+           (case kind
+             (:refresh (incf (%pull-turn-refreshes m))
+                       (let ((lt (stun-attr attrs +attr-lifetime+)))
+                         (when (and lt (>= (length lt) 4))
+                           (setf (turn-alloc-lifetime alloc) (rd-u32be lt 0))))
+                       (setf (%pull-turn-refresh-at m)
+                             (+ (get-internal-real-time)
+                                (%secs->itu (max 1 (/ (turn-alloc-lifetime alloc) 2))))))
+             (:perm (incf (%pull-turn-perm-refreshes m)))
+             (:chan (incf (%pull-turn-chan-refreshes m)))))
+          ((eql (%parse-error-code attrs) 438)        ; stale nonce: take the new one, go again
+           (let ((n (stun-attr attrs +attr-nonce+))) (when n (setf (turn-alloc-nonce alloc) n)))
+           (%pull-turn-request agent kind rtype extra))
+          (t (incf (%pull-turn-failures m))))))))
+
+(defun %pull-turn-upkeep (agent)
+  "Send what is due, retransmit what is unanswered, give up (and retry soon) on the silent."
+  (let ((m (ice-agent-turn-maint agent)) (now (get-internal-real-time)))
+    (when (>= now (%pull-turn-refresh-at m))
+      (setf (%pull-turn-refresh-at m) (+ now (%secs->itu 5)))   ; until its answer reschedules it
+      (%pull-turn-send agent :refresh))
+    (when (>= now (%pull-turn-perms-at m))
+      (setf (%pull-turn-perms-at m) (+ now (%secs->itu *turn-permission-refresh-seconds*)))
+      (%pull-turn-send agent :perm))
+    (when (>= now (%pull-turn-chans-at m))
+      (setf (%pull-turn-chans-at m) (+ now (%secs->itu *turn-channel-refresh-seconds*)))
+      (%pull-turn-send agent :chan))
+    (dolist (p (%pull-turn-pending m))
+      (destructuring-bind (tid kind (type extra) next-send rto give-up-at) p
+        (declare (ignore tid))
+        (cond ((>= now give-up-at)
+               (setf (%pull-turn-pending m) (remove p (%pull-turn-pending m)))
+               (incf (%pull-turn-failures m))
+               (when (eq kind :refresh)
+                 (setf (%pull-turn-refresh-at m) (min (%pull-turn-refresh-at m) (+ now (%secs->itu 3))))))
+              ((>= now next-send)
+               ;; the same request again (a new transaction id: the auth attributes are recomputed,
+               ;; which is what a 438-free server expects of a retransmission it lost)
+               (setf (%pull-turn-pending m) (remove p (%pull-turn-pending m)))
+               (let* ((alloc (ice-agent-turn agent)) (tid2 (stun-transaction-id))
+                      (msg (encode-stun type tid2 (%turn-auth-attrs alloc extra)
+                                        :integrity-key (turn-alloc-key alloc)))
+                      (rto2 (min 2.0 (* 2 rto))))
+                 (ignore-errors (%send-to-server alloc msg))
+                 (push (list tid2 kind (list type extra) (+ now (%secs->itu rto2)) rto2 give-up-at)
+                       (%pull-turn-pending m)))))))))
+
+(defun ice-turn-upkeep-stats (agent)
+  "A pull-mode agent's TURN upkeep so far: (:refreshes n :perm-refreshes n :chan-refreshes n
+:failures n :lifetime s), or NIL when it has no allocation."
+  (let ((m (ice-agent-turn-maint agent)))
+    (and m (list :refreshes (%pull-turn-refreshes m) :perm-refreshes (%pull-turn-perm-refreshes m)
+                 :chan-refreshes (%pull-turn-chan-refreshes m) :failures (%pull-turn-failures m)
+                 :lifetime (turn-alloc-lifetime (ice-agent-turn agent))))))
+
 (defun ice-poll (agent &key (timeout 0) (max 64))
   "PULL MODE: send the checks that are due, then dispatch what has arrived on AGENT's socket --
 waiting up to TIMEOUT seconds for the first datagram, then taking up to MAX more without waiting.
 ON-PACKET (and the STUN answers) run here, on the caller's thread.  Returns the number of
 datagrams dispatched.  Only for an agent started with (ICE-SERVE AGENT :MODE :PULL)."
+  (when (ice-agent-turn agent)
+    (unless (ice-agent-turn-maint agent) (%pull-turn-schedule agent))
+    (%pull-turn-upkeep agent))
   (let ((ck (ice-agent-checks agent)) (now (get-internal-real-time)))
     (when ck
       (cond ((or (ice-agent-peer agent) (ice-agent-stop agent) (>= now (%pull-checks-deadline ck)))
