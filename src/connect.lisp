@@ -16,10 +16,10 @@
 ;;;; that became writable because the connect FAILED is told apart by its peer name,
 ;;;; which does not exist on an unconnected socket.
 ;;;;
-;;;; ON MODUS THE CONNECT IS THE KERNEL'S.  modus's sb-bsd-sockets has no non-blocking
-;;;; mode (its shim has no (SETF NON-BLOCKING-MODE)), so there a connect blocks until it
-;;;; finishes or the kernel gives up, exactly as cl-transport/sockets' TCP-CONNECT does.
-;;;; modus pushes :SB-BSD-SOCKETS and not :SBCL, which is what #-sbcl selects.
+;;;; THE SAME ON MODUS: its sb-bsd-sockets has (SETF NON-BLOCKING-MODE), signals
+;;;; OPERATION-IN-PROGRESS for EINPROGRESS (since modus main of 2026-11-27; before that
+;;;; a plain SOCKET-ERROR, and this connect failed at once there) and has
+;;;; WAIT-UNTIL-FD-USABLE :OUTPUT.
 
 (defpackage #:cl-transport.connect
   (:use #:cl)
@@ -27,7 +27,6 @@
 
 (in-package #:cl-transport.connect)
 
-#+sbcl
 (defun %connect-within (host port timeout)
   "A connected socket and its binary stream, or an error after TIMEOUT seconds."
   (let* ((sock (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp))
@@ -54,9 +53,6 @@
   "Connect to HOST:PORT.  Returns (values SOCKET STREAM): a binary stream, and the
    socket to close when the stream is done with.  Signals if the connect fails or runs
    past TIMEOUT seconds, when one is given."
-  #+sbcl
   (if timeout
       (%connect-within host port timeout)
-      (cl-transport.listeners:open-connection :host host :port port))
-  #-sbcl
-  (progn timeout (cl-transport.listeners:open-connection :host host :port port)))
+      (cl-transport.listeners:open-connection :host host :port port)))
