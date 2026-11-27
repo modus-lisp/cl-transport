@@ -57,6 +57,15 @@
     (list :host (and address (format nil "~{~d~^.~}" (coerce address 'list)))
           :port port)))
 
+(defun %tcp-serve-connection (on-connection sock)
+  "One accepted connection of a :TCP inbound listener, on its own thread."
+  (unwind-protect
+       (funcall on-connection
+                (sb-bsd-sockets:socket-make-stream
+                 sock :input t :output t :element-type '(unsigned-byte 8) :buffering :full)
+                (%peer-plist sock))
+    (ignore-errors (sb-bsd-sockets:socket-close sock))))
+
 (defun %tcp-listen (on-connection opts)
   "Built-in :TCP inbound: bind a local listener and hand each accepted connection to
    ON-CONNECTION on its own thread.  On sb-bsd-sockets and sb-thread, so an inbound
@@ -66,16 +75,13 @@
     (let* ((server (cl-transport.listeners:tcp-listen port :address host))
            (stop nil))
       (labels ((serve (sock)
-                 (sb-thread:make-thread
-                  (lambda ()
-                    (unwind-protect
-                         (funcall on-connection
-                                  (sb-bsd-sockets:socket-make-stream
-                                   sock :input t :output t :element-type '(unsigned-byte 8)
-                                        :buffering :full)
-                                  (%peer-plist sock))
-                      (ignore-errors (sb-bsd-sockets:socket-close sock))))
-                  :name "cl-transport-tcp-conn"))
+                 ;; a global function and :ARGUMENTS, not a closure: this runs on the
+                 ;; accept thread, and modus refuses a thread a closure made on the
+                 ;; thread that starts it.  ON-CONNECTION was made by EXPOSE's caller,
+                 ;; so it may travel as an argument.
+                 (sb-thread:make-thread #'%tcp-serve-connection
+                                        :arguments (list on-connection sock)
+                                        :name "cl-transport-tcp-conn"))
                (accept-loop ()
                  (loop until stop do
                    (handler-case

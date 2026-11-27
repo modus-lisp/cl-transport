@@ -12,7 +12,7 @@
                      :defaults (merge-pathnames "../" (make-pathname :name nil :type nil :defaults *load-truename*)))
       asdf:*central-registry*)
 (handler-bind ((warning #'muffle-warning))
-  (let ((*standard-output* (make-broadcast-stream))) (asdf:load-system "cl-transport")))
+  (let ((*standard-output* (make-broadcast-stream))) (asdf:load-system "cl-transport") (asdf:load-system "bobbin")))
 
 (defpackage #:socks-client-test (:use #:cl)) (in-package #:socks-client-test)
 
@@ -28,28 +28,47 @@
   (let ((srv (cl-transport.listeners:tcp-listen 0 :address "127.0.0.1")))
     (values srv (nth-value 1 (sb-bsd-sockets:socket-name srv)))))
 
-(defun accept-stream (srv)
-  (let ((c (sb-bsd-sockets:socket-accept srv)))
-    (values c (sb-bsd-sockets:socket-make-stream c :input t :output t
-                                                    :element-type '(unsigned-byte 8)
-                                                    :buffering :full))))
+;;; Every thread body here is a named function given its values as :ARGUMENTS: a
+;;; thread made by another thread may not be handed a closure that thread made
+;;; (modus threads share nothing; it is refused there), and the arguments are copies.
+;;; A stream cannot be copied at all, so a thread is handed the SOCKET and makes its
+;;; own stream on it.
+
+(defun socket-stream (c)
+  (sb-bsd-sockets:socket-make-stream c :input t :output t
+                                       :element-type '(unsigned-byte 8) :buffering :full))
+
+(defun echo-conn (c)
+  (let ((s (socket-stream c)))
+   (ignore-errors
+   (loop for b = (read-byte s nil nil) while b do (write-byte b s) (finish-output s))))
+  (ignore-errors (sb-bsd-sockets:socket-close c)))
+
+(defun echo-accept (srv)
+  (loop
+    (sb-thread:make-thread #'echo-conn :arguments (list (sb-bsd-sockets:socket-accept srv)))))
 
 (defun start-echo ()
   (multiple-value-bind (srv port) (listen-loopback)
-    (sb-thread:make-thread
-     (lambda ()
-       (loop
-         (multiple-value-bind (c s) (accept-stream srv)
-           (sb-thread:make-thread
-            (lambda ()
-              (ignore-errors
-               (loop for b = (read-byte s nil nil) while b do (write-byte b s) (finish-output s)))
-              (ignore-errors (sb-bsd-sockets:socket-close c))))))))
+    (sb-thread:make-thread #'echo-accept :arguments (list srv))
     port))
 
 ;;; ---- the SOCKS5 server ------------------------------------------------------------
 
-(defvar *socks-seen* nil "The (name . port) of the most recent SOCKS5 CONNECT, and its atyp.")
+(defvar *seen-channel* (bobbin:make-channel)
+  "The server sends each CONNECT's (name port atyp) here: a thread may not set a
+   global the main thread reads (modus), so it comes back as a message.")
+(defvar *socks-seen* nil "The (name port atyp) of the most recent SOCKS5 CONNECT, as SOCKS-SEEN last found it.")
+
+(defun socks-seen ()
+  "The (name port atyp) of the most recent CONNECT: sent before the reply, so on the
+   channel once SOCKS5-CONNECT has returned."
+  (loop (multiple-value-bind (v ok) (bobbin:channel-try-receive *seen-channel*)
+          (if ok (setf *socks-seen* v) (return *socks-seen*)))))
+
+(defun pump (from to)
+  (ignore-errors
+   (loop for b = (read-byte from nil nil) while b do (write-byte b to) (finish-output to))))
 (defvar *socks-refuse* nil "When non-NIL, the REP code the server answers the request with.")
 
 (defun read-exact (s n)
@@ -63,8 +82,13 @@
                   s)
   (finish-output s))
 
-(defun serve-socks (c s)
-  (ignore-errors
+(defun pump-sockets (from to)
+  "PUMP between two sockets, on a thread of its own: its own streams on them."
+  (ignore-errors (pump (socket-stream from) (socket-stream to))))
+
+(defun serve-socks (c seen-channel)
+  (let ((s (socket-stream c)))
+   (ignore-errors
    ;; greeting: version 5, the methods offered; answer no-auth
    (let ((greet (read-exact s 2)))
      (read-exact s (aref greet 1))
@@ -76,28 +100,24 @@
                        (bytes->string (read-exact s n))))
                   (1 (format nil "~{~d~^.~}" (coerce (read-exact s 4) 'list)))))
           (port (let ((p (read-exact s 2))) (+ (* 256 (aref p 0)) (aref p 1)))))
-     (setf *socks-seen* (list name port atyp))
+     (bobbin:channel-send seen-channel (list name port atyp))
      (cond
        (*socks-refuse* (reply s *socks-refuse*))
        (t
         (multiple-value-bind (up-sock up) (cl-transport.connect:connect-tcp name port)
-          (declare (ignore up-sock))
           (reply s 0)
-          (sb-thread:make-thread
-           (lambda ()
-             (ignore-errors
-              (loop for b = (read-byte up nil nil) while b do (write-byte b s) (finish-output s)))))
-          (ignore-errors
-           (loop for b = (read-byte s nil nil) while b do (write-byte b up) (finish-output up)))))))
+          (sb-thread:make-thread #'pump-sockets :arguments (list up-sock c))
+          (pump s up))))))
    (ignore-errors (sb-bsd-sockets:socket-close c))))
+
+(defun socks-accept (srv seen-channel)
+  (loop
+    (sb-thread:make-thread #'serve-socks
+                           :arguments (list (sb-bsd-sockets:socket-accept srv) seen-channel))))
 
 (defun start-socks ()
   (multiple-value-bind (srv port) (listen-loopback)
-    (sb-thread:make-thread
-     (lambda ()
-       (loop
-         (multiple-value-bind (c s) (accept-stream srv)
-           (sb-thread:make-thread (lambda () (serve-socks c s)))))))
+    (sb-thread:make-thread #'socks-accept :arguments (list srv *seen-channel*))
     port))
 
 (defun echo-through (stream text)
@@ -121,9 +141,9 @@
 
   ;; 2. the hostname goes to the proxy as a name (atyp 3), so the proxy resolves it
   (ok "the target is sent as a domain name (atyp 3)"
-      (third *socks-seen*) 3)
+      (third (socks-seen)) 3)
   (ok "the target name and port are what was asked for"
-      (list (first *socks-seen*) (second *socks-seen*)) (list "127.0.0.1" echo))
+      (list (first (socks-seen)) (second (socks-seen))) (list "127.0.0.1" echo))
 
   ;; 3. a refused CONNECT signals, and names the reply
   (setf *socks-refuse* 5)

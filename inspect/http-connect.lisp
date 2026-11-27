@@ -14,7 +14,7 @@
                      :defaults (merge-pathnames "../" (make-pathname :name nil :type nil :defaults *load-truename*)))
       asdf:*central-registry*)
 (handler-bind ((warning #'muffle-warning))
-  (let ((*standard-output* (make-broadcast-stream))) (asdf:load-system "cl-transport")))
+  (let ((*standard-output* (make-broadcast-stream))) (asdf:load-system "cl-transport") (asdf:load-system "bobbin")))
 
 (defpackage #:http-connect-test (:use #:cl)) (in-package #:http-connect-test)
 
@@ -34,31 +34,45 @@
   (let ((srv (cl-transport.listeners:tcp-listen 0 :address "127.0.0.1")))
     (values srv (nth-value 1 (sb-bsd-sockets:socket-name srv)))))
 
-(defun accept-stream (srv)
-  "The next connection on SRV: (values socket binary-stream)."
-  (let ((c (sb-bsd-sockets:socket-accept srv)))
-    (values c (sb-bsd-sockets:socket-make-stream c :input t :output t
-                                                    :element-type '(unsigned-byte 8)
-                                                    :buffering :full))))
-
 ;;; ---- the echo target --------------------------------------------------------------
+
+;;; Every thread body here is a named function given its values as :ARGUMENTS: a
+;;; thread made by another thread may not be handed a closure that thread made
+;;; (modus threads share nothing; it is refused there), and the arguments are copies.
+;;; A stream cannot be copied at all, so a thread is handed the SOCKET and makes its
+;;; own stream on it.
+
+(defun socket-stream (c)
+  (sb-bsd-sockets:socket-make-stream c :input t :output t
+                                       :element-type '(unsigned-byte 8) :buffering :full))
+
+(defun echo-conn (c)
+  (let ((s (socket-stream c)))
+   (ignore-errors
+   (loop for b = (read-byte s nil nil) while b do (write-byte b s) (finish-output s))))
+  (ignore-errors (sb-bsd-sockets:socket-close c)))
+
+(defun echo-accept (srv)
+  (loop
+    (sb-thread:make-thread #'echo-conn :arguments (list (sb-bsd-sockets:socket-accept srv)))))
 
 (defun start-echo ()
   (multiple-value-bind (srv port) (listen-loopback)
-    (sb-thread:make-thread
-     (lambda ()
-       (loop
-         (multiple-value-bind (c s) (accept-stream srv)
-           (sb-thread:make-thread
-            (lambda ()
-              (ignore-errors
-               (loop for b = (read-byte s nil nil) while b do (write-byte b s) (finish-output s)))
-              (ignore-errors (sb-bsd-sockets:socket-close c))))))))
+    (sb-thread:make-thread #'echo-accept :arguments (list srv))
     port))
 
 ;;; ---- the CONNECT proxy ------------------------------------------------------------
 
-(defvar *seen* nil "The request header of the most recent CONNECT, as a string.")
+(defvar *seen-channel* (bobbin:make-channel)
+  "The proxy sends each CONNECT's request header here: a thread may not set a global
+   the main thread reads (modus), so it comes back as a message.")
+(defvar *seen* nil "The request header of the most recent CONNECT, as SEEN last found it.")
+
+(defun seen ()
+  "The request header of the most recent CONNECT.  The proxy sends it before it
+   replies, so once HTTP-CONNECT has returned it is already on the channel."
+  (loop (multiple-value-bind (h ok) (bobbin:channel-try-receive *seen-channel*)
+          (if ok (setf *seen* h) (return *seen*)))))
 (defvar *mode* :ok "How the proxy answers: :OK, :REFUSE (407), or :EARLY (tunnel bytes
    in the same write as the reply header).")
 
@@ -80,47 +94,54 @@
          do (write-byte b to) (finish-output to)))
   (ignore-errors (close to)))
 
+(defun pipe-sockets (from to)
+  "PIPE between two sockets, on a thread of its own: its own streams on them."
+  (ignore-errors (pipe (socket-stream from) (socket-stream to))))
+
+(defun proxy-conn (c seen-channel)
+  (let ((s (socket-stream c)))
+   (ignore-errors
+   (let ((header (read-header s)))
+     (bobbin:channel-send seen-channel header)
+     (ecase *mode*
+       (:refuse
+        (write-sequence (crlf-bytes (format nil "HTTP/1.1 407 Proxy Authentication Required~c~c~c~c"
+                                            #\Return #\Newline #\Return #\Newline)) s)
+        (finish-output s))
+       ((:ok :early)
+        (let* ((line (subseq header 0 (search (coerce '(#\Return #\Newline) 'string) header)))
+               (target (second (let ((parts '()) (start 0))
+                                 (loop for i = (position #\Space line :start start)
+                                       do (push (subseq line start i) parts)
+                                          (if i (setf start (1+ i)) (return)))
+                                 (nreverse parts))))
+               (colon (position #\: target :from-end t))
+               (host (subseq target 0 colon))
+               (tport (parse-integer target :start (1+ colon)))
+               (up nil)
+               (us (multiple-value-bind (sock stream)
+                       (cl-transport.connect:connect-tcp host tport)
+                     (setf up sock)
+                     stream))
+               (reply (format nil "HTTP/1.1 200 Connection established~c~c~c~c"
+                              #\Return #\Newline #\Return #\Newline)))
+          (if (eq *mode* :early)
+              (write-sequence (crlf-bytes (concatenate 'string reply "EARLY")) s)
+              (write-sequence (crlf-bytes reply) s))
+          (finish-output s)
+          (sb-thread:make-thread #'pipe-sockets :arguments (list up c))
+          (pipe s us)
+          (ignore-errors (sb-bsd-sockets:socket-close up))))))))
+  (ignore-errors (sb-bsd-sockets:socket-close c)))
+
+(defun proxy-accept (srv seen-channel)
+  (loop
+    (sb-thread:make-thread #'proxy-conn
+                           :arguments (list (sb-bsd-sockets:socket-accept srv) seen-channel))))
+
 (defun start-proxy ()
   (multiple-value-bind (srv port) (listen-loopback)
-    (sb-thread:make-thread
-     (lambda ()
-       (loop
-         (multiple-value-bind (c s) (accept-stream srv)
-           (sb-thread:make-thread
-            (lambda ()
-              (ignore-errors
-               (let ((header (read-header s)))
-                 (setf *seen* header)
-                 (ecase *mode*
-                   (:refuse
-                    (write-sequence (crlf-bytes (format nil "HTTP/1.1 407 Proxy Authentication Required~c~c~c~c"
-                                                        #\Return #\Newline #\Return #\Newline)) s)
-                    (finish-output s))
-                   ((:ok :early)
-                    (let* ((line (subseq header 0 (search (coerce '(#\Return #\Newline) 'string) header)))
-                           (target (second (let ((parts '()) (start 0))
-                                             (loop for i = (position #\Space line :start start)
-                                                   do (push (subseq line start i) parts)
-                                                      (if i (setf start (1+ i)) (return)))
-                                             (nreverse parts))))
-                           (colon (position #\: target :from-end t))
-                           (host (subseq target 0 colon))
-                           (tport (parse-integer target :start (1+ colon)))
-                           (up nil)
-                           (us (multiple-value-bind (sock stream)
-                                   (cl-transport.connect:connect-tcp host tport)
-                                 (setf up sock)
-                                 stream))
-                           (reply (format nil "HTTP/1.1 200 Connection established~c~c~c~c"
-                                          #\Return #\Newline #\Return #\Newline)))
-                      (if (eq *mode* :early)
-                          (write-sequence (crlf-bytes (concatenate 'string reply "EARLY")) s)
-                          (write-sequence (crlf-bytes reply) s))
-                      (finish-output s)
-                      (sb-thread:make-thread (lambda () (pipe us s)))
-                      (pipe s us)
-                      (ignore-errors (sb-bsd-sockets:socket-close up)))))))
-              (ignore-errors (sb-bsd-sockets:socket-close c))))))))
+    (sb-thread:make-thread #'proxy-accept :arguments (list srv *seen-channel*))
     port))
 
 ;;; ---- checks -----------------------------------------------------------------------
@@ -140,9 +161,9 @@
       (ok "tunnel echoes bytes back through the proxy" (bytes->string got) "ping"))
     ;; 2. the proxy was asked for the target as CONNECT host:port, with a Host header
     (ok "proxy received CONNECT to the target"
-        (search (format nil "CONNECT 127.0.0.1:~d HTTP/1.1" echo) *seen*) 0)
+        (search (format nil "CONNECT 127.0.0.1:~d HTTP/1.1" echo) (seen)) 0)
     (ok "CONNECT carries the Host header"
-        (and (search (format nil "Host: 127.0.0.1:~d" echo) *seen*) t) t)
+        (and (search (format nil "Host: 127.0.0.1:~d" echo) (seen)) t) t)
     (funcall closer))
 
   ;; 3. Proxy-Authorization goes out when given, and not when not
@@ -153,13 +174,13 @@
                                                 :proxy-authorization "Basic dGVzdDp0ZXN0"
                                                 :timeout 10)
       (ok "Proxy-Authorization is sent when configured"
-          (and (search "Proxy-Authorization: Basic dGVzdDp0ZXN0" *seen*) t) t)
+          (and (search "Proxy-Authorization: Basic dGVzdDp0ZXN0" (seen)) t) t)
       (funcall closer)
       (cl-transport.http-connect:http-connect "127.0.0.1" echo
                                               :proxy-host "127.0.0.1" :proxy-port proxy
                                               :timeout 10)
       (ok "Proxy-Authorization is absent when not configured"
-          (and (search "Proxy-Authorization" *seen*) t) nil)))
+          (and (search "Proxy-Authorization" (seen)) t) nil)))
 
   ;; 4. a refusal is an error that names the status
   (progn (setf *mode* :refuse)
@@ -244,14 +265,15 @@
         :refused))
 
   ;; 10. EXPOSE :tcp hands each connection to the callback, with the peer's address
-  (let* ((seen nil)
-         (lock (sb-thread:make-mutex))
+  ;; the callback runs on the connection's thread, so it reports the peer as a
+  ;; message: on modus it may not store into a list this thread made
+  (let* ((peers (bobbin:make-channel))
          (port (multiple-value-bind (srv p) (listen-loopback)
                  (sb-bsd-sockets:socket-close srv)
                  p))
          (closer (cl-transport:expose
                   (lambda (stream peer)
-                    (sb-thread:with-mutex (lock) (push peer seen))
+                    (bobbin:channel-send peers peer)
                     (write-sequence (crlf-bytes "hello") stream) (finish-output stream))
                   :backend :tcp :host "127.0.0.1" :port port)))
     (unwind-protect
@@ -262,8 +284,7 @@
              (ok "EXPOSE :tcp sends each connection to the callback" (bytes->string got) "hello"))
            (sb-bsd-sockets:socket-close sock))
       (funcall closer))
-    (sleep 0.1)
-    (let ((peer (sb-thread:with-mutex (lock) (first seen))))
+    (let ((peer (bobbin:channel-receive peers :timeout 10)))
       (ok "the callback is told the peer's address" (getf peer :host) "127.0.0.1")
       (ok "the callback is told the peer's port" (and (integerp (getf peer :port)) t) t))))
 
