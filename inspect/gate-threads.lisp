@@ -1,7 +1,6 @@
 ;;;; gate-threads.lisp — the gate armed, with connections made from worker threads.
 ;;;;
-;;;;   sbcl --script inspect/gate-threads.lisp
-;;;;   modus --script inspect/gate-threads.lisp
+;;;;   $LISP --script inspect/gate-threads.lisp       (sbcl or modus)
 ;;;;
 ;;;; On SBCL every thread writes the gate's record directly.  On modus threads share no
 ;;;; state, so a worker SENDS its bookkeeping to the thread that armed the gate, over a
@@ -55,7 +54,10 @@
   ;; drained the channel, from this computation's own copy.
   (cl-transport.gate::note-name #(127 0 0 2) "denied.test")
   (list (try-connect #(127 0 0 2))           ; denied by name
-        (try-connect #(127 0 0 3))           ; allowed: refused by the network
+        ;; allowed: refused by the network.  127.0.0.1 and not another loopback address:
+        ;; macOS answers only 127.0.0.1, and a connect to 127.0.0.3 there waits out the
+        ;; 75-second SYN timeout instead of being refused.
+        (try-connect #(127 0 0 1))
         (try-datagrams #(127 0 0 4) +datagrams+)))
 
 (format t "~&== the gate, with workers~%")

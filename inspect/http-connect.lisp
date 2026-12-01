@@ -1,6 +1,6 @@
 ;;;; http-connect.lisp — the :HTTP-CONNECT carrier, against a real CONNECT proxy.
 ;;;;
-;;;;   sbcl --script inspect/http-connect.lisp
+;;;;   $LISP --script inspect/http-connect.lisp
 ;;;;
 ;;;; Nothing beyond SBCL: the carrier, the proxy and the echo server are all sb-bsd-sockets
 ;;;; and sb-thread.  Every socket is 127.0.0.1 on an ephemeral port.  The proxy is a

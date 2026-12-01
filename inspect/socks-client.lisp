@@ -1,6 +1,6 @@
 ;;;; socks-client.lisp — the :SOCKS5 carrier, and EXPOSE's closer, against a real SOCKS5 server.
 ;;;;
-;;;;   sbcl --script inspect/socks-client.lisp
+;;;;   $LISP --script inspect/socks-client.lisp
 ;;;;
 ;;;; The SOCKS5 server is a loopback thread that does the RFC 1928 handshake, then either
 ;;;; tunnels to the target or refuses with a chosen reply code, and records what it was

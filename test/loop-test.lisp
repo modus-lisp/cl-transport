@@ -1,6 +1,6 @@
 ;;;; test/loop-test.lisp -- the event loop: timers, cancel, UDP, TCP accept+read, cross-thread
 ;;;; POST, and a signalling callback that must not end the loop.
-;;;; sbcl --script test/loop-test.lisp
+;;;; $LISP --script test/loop-test.lisp
 (require :asdf)
 (push (truename "./") asdf:*central-registry*)
 (asdf:load-system "cl-transport/loop" :verbose nil)

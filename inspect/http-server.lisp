@@ -1,7 +1,6 @@
 ;;;; http-server.lisp -- cl-transport/http-server on real loopback sockets, SBCL or modus.
 ;;;;
-;;;;   sbcl --script inspect/http-server.lisp
-;;;;   modus --script inspect/http-server.lisp
+;;;;   $LISP --script inspect/http-server.lisp       (sbcl or modus)
 ;;;;
 ;;;; Two clients: this file's own (raw bytes through cl-transport.sockets, so a check can
 ;;;; see exactly what went over the wire), and -- the reference check -- clients that are

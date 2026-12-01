@@ -126,4 +126,16 @@
      (:file "http-connect-client")  ; HTTP CONNECT client (HTTPS_PROXY, corporate egress)
      (:file "transport")     ; DIAL + REGISTER-TRANSPORT (outbound)
      (:file "inbound")       ; EXPOSE + REGISTER-LISTENER (inbound; :tcp built in)
-     (:file "gate")))))      ; the hook itself, and INITIALIZE
+     (:file "gate"))))       ; the hook itself, and INITIALIZE
+  :in-order-to ((test-op (test-op "cl-transport/test"))))
+
+;;; Every offline suite (inspect/*.lisp, test/*.lisp), each in a fresh image on $LISP: see
+;;; test/suites.lisp for why processes.  Depending on every system the suites load means
+;;; ASDF compiles them all here first, so the suites, running at once, only load fasls.
+(defsystem "cl-transport/test"
+  :description "cl-transport's offline suites, on loopback sockets."
+  :depends-on ("cl-transport" "cl-transport/sockets" "cl-transport/http-server"
+               "cl-transport/tcp" "cl-transport/loop" "cl-transport/ice" "bobbin")
+  :components ((:module "test" :components ((:file "suites"))))
+  ;; RUN signals an error on a failure: test-op ignores what PERFORM returns.
+  :perform (test-op (o c) (uiop:symbol-call '#:cl-transport.test '#:run)))

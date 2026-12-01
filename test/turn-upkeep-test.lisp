@@ -1,11 +1,14 @@
 ;;;; test/turn-upkeep-test.lisp -- a PULL-mode ICE agent keeps its TURN allocation alive itself.
-;;;;   sbcl --script test/turn-upkeep-test.lisp        (modus --script too)
+;;;;   $LISP --script test/turn-upkeep-test.lisp       (sbcl or modus)
 ;;;; A stand-in TURN server (a UDP socket on 127.0.0.1, read by this same thread) answers
 ;;;; Refresh, CreatePermission and ChannelBind.  The allocation's lifetime is 4 s and the
 ;;;; permission/channel intervals are shortened, so within ~7 s of ICE-POLL an agent that
 ;;;; refreshes sends several of each -- and one that does not sends none.  The first Refresh is
 ;;;; answered 438 (stale nonce) with a new nonce, which the next must carry.  Exits 0 iff all pass.
 (require :asdf)
+;; bordeaux-threads comes from quicklisp, and --script skips the init file that loads it
+(let ((ql (merge-pathnames "quicklisp/setup.lisp" (user-homedir-pathname))))
+  (when (probe-file ql) (load ql)))
 (asdf:initialize-source-registry)
 (push (truename "./") asdf:*central-registry*)
 (asdf:load-system "cl-transport/ice" :verbose nil)

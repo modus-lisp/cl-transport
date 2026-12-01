@@ -1,7 +1,6 @@
 ;;;; sockets.lisp — cl-transport/sockets on real loopback sockets, SBCL or modus.
 ;;;;
-;;;;   sbcl --script inspect/sockets.lisp
-;;;;   modus --script inspect/sockets.lisp
+;;;;   $LISP --script inspect/sockets.lisp       (sbcl or modus)
 ;;;;
 ;;;; One file for both: it uses nothing but the system under test and ANSI CL, so a
 ;;;; difference between the two Lisps shows up as a failure here.  Every socket is

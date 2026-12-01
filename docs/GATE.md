@@ -137,5 +137,6 @@ path.
 ## Gate
 
 ```
-sbcl --script inspect/transport-gate.lisp
+bin/test                                    # every suite, this one included
+${LISP:-sbcl} --script inspect/transport-gate.lisp   # just this one
 ```

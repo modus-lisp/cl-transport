@@ -1,6 +1,6 @@
 ;;;; transport-gate.lisp — the gate does what it says.
 ;;;;
-;;;;   sbcl --script inspect/transport-gate.lisp
+;;;;   $LISP --script inspect/transport-gate.lisp
 ;;;;
 ;;;; No network is required for the checks that matter: a DENY is proved by the
 ;;;; connection never being attempted, and the one test that does reach out is

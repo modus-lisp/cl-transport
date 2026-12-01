@@ -1,6 +1,6 @@
 ;;;; tcp.lisp — the TCP engine does what TCP says, against a scripted peer.
 ;;;;
-;;;;   sbcl --script inspect/tcp.lisp
+;;;;   $LISP --script inspect/tcp.lisp
 ;;;;
 ;;;; The engine has no passive open and nothing here may open a raw socket, so the
 ;;;; far end is a script written with the same segment codec.  The checksum, the

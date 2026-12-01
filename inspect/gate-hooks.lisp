@@ -1,6 +1,6 @@
 ;;;; gate-hooks.lisp — the gate's hooks leave the operators as they found them.
 ;;;;
-;;;;   sbcl --script inspect/gate-hooks.lisp
+;;;;   $LISP --script inspect/gate-hooks.lisp
 ;;;;
 ;;;; transport-gate.lisp checks what the gate DECIDES.  This checks how it attaches: an
 ;;;; :around method on an operator that is a generic function, a replaced definition on
