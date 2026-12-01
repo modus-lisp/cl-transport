@@ -170,7 +170,7 @@
 
 (head "and it catches code that does not know it exists")
 ;; usocket is third-party and was never edited: this is the whole claim of the design.
-(if (handler-case (progn (funcall (read-from-string "ql:quickload") :usocket :silent t) t)
+(if (handler-case (progn (require :usocket) t)
       (error () nil))
     (progn
       (cl-transport.gate:clear-policy) (cl-transport.gate:clear-connections)
