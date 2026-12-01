@@ -451,14 +451,17 @@
    bytes already buffered count.  UDP, an endpoint, ends the wait too when it has
    input (it is pumped).  Checks every descriptor, then sleeps in slices of 10 ms
    on UDP if given, else on the first socket."
-  (let ((deadline (+ (get-internal-real-time) (round (* timeout-ms internal-time-units-per-second) 1000))))
+  (let ((deadline (+ (get-internal-real-time) (round (* timeout-ms internal-time-units-per-second) 1000)))
+        (pumped 0))                     ; datagrams the last slice's pump read
     (loop
       (let ((ready (remove-if-not (lambda (s) (or (tcp-buffered-p s) (%readable-p s 0))) sockets)))
-        (when (or ready (and udp (plusp (udp-pump udp :timeout-ms 0))))
+        (when (or ready (plusp pumped) (and udp (plusp (udp-pump udp :timeout-ms 0))))
           (return ready))
         (let ((left (- deadline (get-internal-real-time))))
           (when (<= left 0) (return nil))
           (let ((slice (min 1/100 (/ left internal-time-units-per-second))))
-            (cond (udp (udp-pump udp :timeout-ms (round (* slice 1000))))
+            ;; A datagram that arrives during the slice is read by this pump, so its count
+            ;; is what ends the wait: the next pump finds nothing left to read.
+            (cond (udp (setf pumped (udp-pump udp :timeout-ms (round (* slice 1000)))))
                   (sockets (%readable-p (first sockets) slice))
                   (t (sleep slice)))))))))
