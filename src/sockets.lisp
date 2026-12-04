@@ -398,14 +398,15 @@
     (ignore-errors (sb-bsd-sockets:socket-close (tcp-socket-sock ts)))))
 
 (defun tcp-connect (host port &key (timeout-secs 10))
-  "A TCP-SOCKET connected to HOST:PORT.  TIMEOUT-SECS bounds the connect on SBCL (a
-   non-blocking connect); modus's sb-bsd-sockets has no non-blocking connect, so
-   there it is the kernel's."
+  "A TCP-SOCKET connected to HOST:PORT.  TIMEOUT-SECS bounds the connect: a
+   non-blocking connect, waited out with poll(2).  On SBCL and on modus (whose
+   sb-bsd-sockets has NON-BLOCKING-MODE, OPERATION-IN-PROGRESS for EINPROGRESS, and a
+   polling WAIT-UNTIL-FD-USABLE :OUTPUT); anywhere else it is the kernel's."
   (let ((s (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp))
         (addr (resolve-host host)))
     (handler-case
         (progn
-          #+sbcl
+          #+(or sbcl modus)
           (progn
             (setf (sb-bsd-sockets:non-blocking-mode s) t)
             (handler-case (sb-bsd-sockets:socket-connect s addr port)
@@ -415,7 +416,7 @@
             ;; the connect's outcome: a refused one shows as an error on the peer name
             (sb-bsd-sockets:socket-peername s)
             (setf (sb-bsd-sockets:non-blocking-mode s) nil))
-          #-sbcl
+          #-(or sbcl modus)
           (progn timeout-secs (sb-bsd-sockets:socket-connect s addr port))
           (ignore-errors (setf (sb-bsd-sockets:sockopt-tcp-nodelay s) t))
           (%make-tcp-socket s))
