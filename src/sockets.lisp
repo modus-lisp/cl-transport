@@ -410,7 +410,12 @@
           (progn
             (setf (sb-bsd-sockets:non-blocking-mode s) t)
             (handler-case (sb-bsd-sockets:socket-connect s addr port)
-              (sb-bsd-sockets:operation-in-progress () nil))
+              (sb-bsd-sockets:operation-in-progress () nil)
+              ;; modus on Windows before 2026-12-06: Winsock's WSAEWOULDBLOCK came through
+              ;; as EAGAIN (11), a plain SOCKET-ERROR, for the same connect under way
+              #+modus
+              (sb-bsd-sockets:socket-error (e)
+                (unless (eql (sb-bsd-sockets:socket-error-errno e) 11) (error e))))
             (unless (sb-sys:wait-until-fd-usable (sb-bsd-sockets:socket-file-descriptor s) :output timeout-secs)
               (error "connect to ~a:~d timed out" host port))
             ;; the connect's outcome: a refused one shows as an error on the peer name
